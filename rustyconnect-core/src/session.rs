@@ -801,27 +801,17 @@ fn process_line(line: &str, report: &Reporter, progress: &Arc<Mutex<Progress>>, 
         if info.ip.is_empty() {
             // gpclient does not print the tunnel address on its "Connected"
             // line; ask the OS for the VPN interface address instead. The
-            // GPConnect service can take several seconds to bring the
-            // adapter up after the "Connected" line, so poll for ~15 s and
-            // write the result back into `Progress` — otherwise a later
-            // details update would re-emit `Connected` with an empty IP.
+            // The tunnel adapter can take several seconds to appear after
+            // the "Connected" line, so poll for ~15 s and write the result
+            // back into `Progress` — otherwise a later details update would
+            // re-emit `Connected` with an empty IP. (The GPConnect service
+            // IPC does not track CLI-initiated tunnels, so `tunnel_ip()`'s
+            // ipconfig parse is the only source here.)
             let report2 = report.clone();
             let progress2 = progress.clone();
             std::thread::spawn(move || {
-                #[cfg(windows)]
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok();
                 for _ in 0..30 {
-                    #[cfg(windows)]
-                    let ip = rt
-                        .as_ref()
-                        .and_then(|rt| rt.block_on(crate::gpconnect::tunnel_ipv4()).ok().flatten())
-                        .or_else(tunnel_ip);
-                    #[cfg(not(windows))]
-                    let ip = tunnel_ip();
-                    if let Some(ip) = ip {
+                    if let Some(ip) = tunnel_ip() {
                         let info = {
                             let mut p = progress2.lock().unwrap();
                             p.info.ip = ip;
@@ -977,9 +967,14 @@ fn parse_tunnel_ip(text: &str) -> Option<String> {
             continue;
         }
         if section_is_vpn && lower.contains("ipv4") {
-            // "... . . . . . . . . . . . : 10.1.2.3" / "IPv4-адрес ... : 10.1.2.3"
+            // "... . . . . . . . . . . . : 10.1.2.3(Preferred)" — ipconfig
+            // appends a parenthetical suffix; take the first token only.
             if let Some(candidate) = t.rsplit(':').next() {
-                let ip = candidate.trim();
+                let ip = candidate
+                    .trim()
+                    .split(['(', ' ', '\t'])
+                    .next()
+                    .unwrap_or("");
                 if ip.parse::<std::net::Ipv4Addr>().is_ok() {
                     return Some(ip.to_string());
                 }
@@ -1635,6 +1630,10 @@ PPP adapter GP Connect Tunnel:
    Subnet Mask . . . . . . . . . . . : 255.255.255.255
 "#;
         assert_eq!(parse_tunnel_ip(ipconfig).as_deref(), Some("10.50.11.7"));
+        // Real GP Connect 3.x output: "Unknown adapter <portal><n>:" and a
+        // "(Preferred)" suffix after the address.
+        let real = "Unknown adapter vpn.etsp.ru1:\n\n   IPv4 Address. . . . . . . . . . . : 172.16.24.247(Preferred) \n";
+        assert_eq!(parse_tunnel_ip(real).as_deref(), Some("172.16.24.247"));
         // Russian Windows header wording.
         let ru = "Адаптер PPP PPP-адаптер:\n\n   IPv4-адрес. . . . . . . . . . : 10.0.0.2\n";
         assert_eq!(parse_tunnel_ip(ru).as_deref(), Some("10.0.0.2"));

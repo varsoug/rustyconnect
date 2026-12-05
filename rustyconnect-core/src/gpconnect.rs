@@ -42,6 +42,13 @@ pub async fn tunnel_ipv4() -> Result<Option<String>, String> {
     with_session(|mut session| async move { session.tunnel_ipv4().await }).await
 }
 
+/// Debug helper: the raw `Attached` snapshot JSON (VpnEnv). Used by the
+/// `gp_ipc_probe` example to inspect the wire shape.
+#[doc(hidden)]
+pub async fn attach_snapshot() -> Result<serde_json::Value, String> {
+    with_session(|session| async move { Ok(session.snapshot) }).await
+}
+
 async fn with_session<T, F, Fut>(f: F) -> Result<T, String>
 where
     F: FnOnce(ServiceSession) -> Fut,
