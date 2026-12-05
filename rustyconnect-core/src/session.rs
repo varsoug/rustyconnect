@@ -274,6 +274,13 @@ async fn worker_loop(
     // connect; doing it on every reconnect would kill our own tunnel.
     let mut stale_cleared = false;
 
+    // A killed GUI leaves the tunnel inside the GPConnect service — clean
+    // it once at startup so the app never reports Disconnected over live
+    // routes. Portal-agnostic on Windows; Unix needs the backend choice,
+    // so it stays lazy (first Connect).
+    #[cfg(windows)]
+    clear_stale_session_at_startup().await;
+
     while let Some(job) = cmd_rx.recv().await {
         // Connect and Stop end the previous connection: its Child has
         // kill_on_drop set, so aborting the task kills the backend. Respond
@@ -439,6 +446,23 @@ async fn run_disconnect(bin: &std::path::Path) -> Option<io::Result<std::process
 /// A killed GUI can leave `gpclient`/`openconnect` running with the tunnel
 /// up, which makes every later connect fail with "another instance". Called
 /// once before the first connect. Cheap no-op when nothing stale exists.
+#[cfg(windows)]
+pub async fn clear_stale_session_at_startup() {
+    if !stale_session_present() {
+        tracing::info!("no stale VPN session detected; skipping startup cleanup");
+        return;
+    }
+    tracing::info!("stale VPN session detected at startup; cleaning up");
+    kill_orphaned_backends().await;
+    match crate::gpconnect::request_disconnect().await {
+        Ok(()) => tracing::info!("startup cleanup: service accepted disconnect"),
+        Err(e) => {
+            tracing::info!("startup cleanup: IPC disconnect failed ({e}); restarting service");
+            restart_gpconnect_service().await;
+        }
+    }
+}
+
 pub async fn clear_stale_session(portal: &PortalConfig, bin: &std::path::Path) {
     #[cfg(windows)]
     {
