@@ -593,8 +593,22 @@ impl RustyConnect {
             Some(idx) if idx < self.config.portals.len() => {
                 let old = &self.config.portals[idx];
                 if old.portal == portal.portal && old.username == portal.username {
-                    // Same credentials — keep the stored password.
-                    portal.password = old.password.clone();
+                    // Same credentials — keep the stored password, moving
+                    // it when the storage backend changed so the secret
+                    // never sits in the wrong place (or both).
+                    match (old.password_storage, portal.password_storage) {
+                        (PasswordStorage::ConfigFile, PasswordStorage::Keyring) => {
+                            if let Some(pw) = old.password.clone() {
+                                let _ = store_password(&portal.portal, &portal.username, &pw);
+                            }
+                            portal.password = None;
+                        }
+                        (PasswordStorage::Keyring, PasswordStorage::ConfigFile) => {
+                            portal.password = get_password(&portal.portal, &portal.username);
+                            let _ = delete_password(&portal.portal, &portal.username);
+                        }
+                        _ => portal.password = old.password.clone(),
+                    }
                 } else {
                     self.delete_portal_password(idx);
                 }
