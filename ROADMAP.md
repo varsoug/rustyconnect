@@ -104,9 +104,14 @@ backend" moves to far-future research.
   in a helper binary and do auth via libopenconnect's API; the worker
   still needs a userspace TCP/IP stack + SOCKS5 (smoltcp). On Linux the
   cheap path already exists: `openconnect --script-tun`/`gpclient
-  --script-tun` + ocproxy/go-ocproxy. Interim workaround for the
-  throne-tun coexistence problem: official GP Connect ≥3.2 has "Local
-  Proxy" mode (SOCKS5+HTTP) in its main window.
+  --script-tun` + ocproxy/go-ocproxy.
+
+  **Decision (2026-12):** interim = official GP Connect ≥3.2 "Local
+  Proxy" mode for coexistence with other VPN clients; RustyConnect SOCKS5
+  = post-1.0 via **patched gpclient** (add Windows `--script-tun` to the
+  CLI — gpservice already supports ScriptTun — plus a packet worker with
+  SOCKS5+smoltcp). Full ConnectRequest/auth reimplementation rejected for
+  now (native-backend scale).
 - **SAML paste flow** — manual SAML-response paste as fallback when the
   localhost redirect channel is broken (Tailscale etc.). Backlog; user has
   no way to test it yet.
