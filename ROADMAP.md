@@ -88,9 +88,25 @@ backend" moves to far-future research.
   tunnel DNS. Study openprotect's registry implementation first (Apache-2.0).
   Per-portal or global toggle TBD during implementation.
 - **SOCKS5 proxy mode** — per-portal `routing: FullTunnel | SocksProxy`.
-  On Windows it's niche (per-app VPN without route takeover); on Linux
-  it's the no-root path. Needs UI to tell the user which apps to point at
-  the proxy. Design before building.
+  On Windows it's niche (per-app VPN without route takeover — e.g. when
+  another VPN client owns the routes); on Linux it's the no-root path.
+  Needs UI to tell the user which apps to point at the proxy.
+
+  Researched 2026-12 (see `docs/research-notes.md`): the clean Windows path
+  is GPConnect service **ScriptTun mode** — `WsRequest::Connect` accepts
+  `args.packet_delivery = { type: "scriptTun", value: { launchId, program,
+  args, bootstrap } }`; the service then launches our worker exe with two
+  named pipes (`OPENCONNECT_SCRIPT_TUN_CONTROL_PIPE` = JSON control,
+  `VPN_PIPE` = message-mode IP packets) instead of touching system routes.
+  Requires reimplementing portal auth (authcookie/ConnectionPlan) — same
+  scale as a native backend. Alternative: link the installed
+  `libopenconnect-5.dll` (yuezk fork, exports `openconnect_setup_tun_pipe`)
+  in a helper binary and do auth via libopenconnect's API; the worker
+  still needs a userspace TCP/IP stack + SOCKS5 (smoltcp). On Linux the
+  cheap path already exists: `openconnect --script-tun`/`gpclient
+  --script-tun` + ocproxy/go-ocproxy. Interim workaround for the
+  throne-tun coexistence problem: official GP Connect ≥3.2 has "Local
+  Proxy" mode (SOCKS5+HTTP) in its main window.
 - **SAML paste flow** — manual SAML-response paste as fallback when the
   localhost redirect channel is broken (Tailscale etc.). Backlog; user has
   no way to test it yet.

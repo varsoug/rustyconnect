@@ -81,7 +81,21 @@ Must be studied **before** borrowing any idea or implementation from them:
 - NRPT split-DNS on Windows (study openprotect's implementation first).
 - gpclient flags surfaced in Settings: `--mtu`, `--cookie-cache`,
   `--log-format json` (JSON logs would replace heuristic output parsing).
-- SOCKS5 proxy mode (per-app VPN without a system tunnel).
+- SOCKS5 proxy mode (per-app VPN without a system tunnel). Windows design
+  (researched): GPConnect service ScriptTun mode — `ConnectRequest.args.
+  packet_delivery = scriptTun{launchId, program, args, bootstrap}` makes
+  gpservice launch a user-session worker with `OPENCONNECT_SCRIPT_TUN_
+  CONTROL_PIPE` (u32-length-prefixed JSON: Configure/Ready/Activate/
+  Activated/Suspend/Suspended/Stop) and `VPN_PIPE` (message-mode named
+  pipe, one IP packet per message). Sources: yuezk/GlobalProtect-openconnect
+  `crates/gpapi/src/script_tun.rs`, `apps/gpservice/src/vpn_task/
+  script_tun*`; installed gpservice 3.7.1 (built 2026-11-21) postdates the
+  feature (3.2.0, 2026-10-22) and installed `libopenconnect-5.dll` exports
+  `openconnect_setup_tun_pipe`/`_fd`/`_script`. Blocker: reaching
+  ScriptTun needs a full `WsRequest::Connect` (ConnectionPlan +
+  authcookie) = portal-auth reimplementation; gpclient CLI exposes
+  `--script-tun`/`--script` only on Unix (`#[cfg(unix)]`). Linux path is
+  ready-made: `--script-tun` + ocproxy/go-ocproxy.
 - Automated HIP reports / custom HIP scripts.
 - Direct gateway connect without a saved portal.
 - Headless SAML/Okta flows (CLI-ish connect without a browser).
