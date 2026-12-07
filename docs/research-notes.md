@@ -62,6 +62,26 @@ Must be studied **before** borrowing any idea or implementation from them:
 - **MagiShira/globalprotect-openconnect-openui** — Tauri frontend; only
   useful as a UX reference, the stack itself is banned (see hard rules).
 
+## Field observations (live GP Connect 3.7.1, 2026-12-07)
+
+- **GPConnect writes its own NRPT rules.** While the tunnel is up,
+  `Get-DnsClientNrptRule` shows a catch-all rule `Namespace: {.}` →
+  tunnel DNS servers (`10.50.11.x`), `Comment: GPConnect:<uuid>`. The
+  tunnel adapter itself carries NO DNS servers — all DNS goes through
+  NRPT. Our `nrpt.rs` correctly skips installing duplicates (foreign
+  namespace coverage check).
+- **Cleanup lags disconnect.** Right after Disconnect the `GPConnect:*`
+  rule was still present; it disappeared shortly after (service-side
+  cleanup, not instant). If it ever fails to be removed, ALL DNS would
+  point at unreachable tunnel resolvers — potential future hardening:
+  detect a stale catch-all `{.}` NRPT rule while no GP tunnel exists and
+  remove it at startup. NOT implemented — the `Comment` tag is not
+  stored in the registry (PowerShell-level only), so attribution is
+  heuristic at best; revisit if a real incident is observed.
+- Our NRPT rules only materialise on the **openconnect backend**
+  (vpnc-script puts DNS on the Wintun adapter); gpclient relies on the
+  service's own rules.
+
 ## Approved features
 
 - **Reconnect on wake** — done (Windows `WM_POWERBROADCAST` in the tray
