@@ -17,7 +17,7 @@ a NixOS flake with a package, module and dev shell) and macOS are best-effort.
 | 🔑 **Two auth modes** | Username/password and SAML SSO via your own browser (OpenConnect `--external-browser`). One-time-code (MFA) prompts are answered in a small dialog. |
 | 🧩 **Two backends** | Drive the tunnel with the `openconnect` CLI (default) or with `gpclient`, which performs the portal login itself and presents a different client profile to the portal. |
 | 🧅 **Real VPN** | Portal discovery, gateway connect, ESP tunnel, reconnect on unexpected drop, live log view. |
-| 🪟 **Windows first** | The primary platform: system tray (theme-aware icons, reconnect on wake), self-elevation, Credential Manager, GPConnect service cleanup. |
+| 🪟 **Windows first** | The primary platform: system tray (theme-aware icons, reconnect on wake), self-elevation, Credential Manager, GPConnect service cleanup, NRPT split DNS. |
 | 🧬 **Per-portal options** | Backend, auth mode, password storage (keyring/config file), HIP report (auto/off/built-in/custom script), direct-gateway connect. |
 | 🐧 **NixOS-first** | `nix build`, a `services.rustyconnect` NixOS module (declarative portals, sudo wrapper, keyring), and a ready dev shell. |
 | 📋 **Error mapping** | Failure messages mapped to the official client's taxonomy (see `docs/protocol-notes.md`, REA-backed RE notes). |

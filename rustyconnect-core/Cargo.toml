@@ -30,4 +30,11 @@ snow = { version = "0.10", default-features = false, features = [
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 futures-util = "0.3"
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Services",
+] }
+# NRPT split-DNS rules are plain registry writes under DnsCache\Parameters.
+winreg = "0.55"

@@ -307,6 +307,8 @@ async fn worker_loop(
                     disconnect_cleanup(&portal, &openconnect_bin).await;
                 }
                 report.set(ConnState::Disconnected);
+                #[cfg(windows)]
+                let _ = crate::nrpt::sweep_own();
             }
             Job::Connect {
                 portal,
@@ -314,6 +316,8 @@ async fn worker_loop(
                 openconnect_bin: bin,
             } => {
                 report.set(ConnState::Connecting);
+                #[cfg(windows)]
+                let _ = crate::nrpt::sweep_own();
                 if !stale_cleared {
                     stale_cleared = true;
                     clear_stale_session(&portal, &bin).await;
@@ -448,6 +452,12 @@ async fn run_disconnect(bin: &std::path::Path) -> Option<io::Result<std::process
 /// once before the first connect. Cheap no-op when nothing stale exists.
 #[cfg(windows)]
 pub async fn clear_stale_session_at_startup() {
+    // A killed GUI leaves our NRPT split-DNS rules behind even when the
+    // tunnel itself is already gone — sweep unconditionally (cheap when
+    // there is nothing to remove).
+    if let Err(e) = crate::nrpt::sweep_own() {
+        tracing::warn!("startup cleanup: NRPT sweep failed: {e}");
+    }
     if !stale_session_present() {
         tracing::info!("no stale VPN session detected; skipping startup cleanup");
         return;
@@ -821,6 +831,14 @@ fn process_line(line: &str, report: &Reporter, progress: &Arc<Mutex<Progress>>, 
         p.info.ip = ip;
         p.info.gateway = portal.to_string();
         report.set(ConnState::Connected(p.info.clone()));
+        #[cfg(windows)]
+        {
+            // Split DNS: pin the tunnel's DNS suffix+servers into NRPT so
+            // corporate names keep resolving through the tunnel even when
+            // another VPN client owns the system routes. Runs on its own
+            // thread — it polls `ipconfig` until the adapter shows DNS.
+            std::thread::spawn(install_split_dns);
+        }
         let info = p.info.clone();
         if info.ip.is_empty() {
             // gpclient does not print the tunnel address on its "Connected"
@@ -1004,6 +1022,208 @@ fn parse_tunnel_ip(text: &str) -> Option<String> {
                 }
             }
         }
+    }
+    None
+}
+
+/// Install NRPT split-DNS rules for the tunnel once it is connected.
+///
+/// Polls `ipconfig /all` for ~15 s because the adapter's DNS fields can
+/// lag the "Connected" line. Skips namespaces already covered by existing
+/// non-RustyConnect rules (the GPConnect service writes its own
+/// `GPConnect:*` NRPT rules when the portal pushes split DNS — installing
+/// a duplicate would only add noise).
+#[cfg(windows)]
+fn install_split_dns() {
+    if let Err(e) = crate::nrpt::sweep_own() {
+        tracing::warn!("nrpt: pre-connect sweep failed: {e}");
+    }
+    for _ in 0..30 {
+        if let Some(rule) = tunnel_dns_rule() {
+            let covered = match crate::nrpt::foreign_namespaces() {
+                Ok(ns) => ns.iter().any(|n| n.eq_ignore_ascii_case(&rule.namespace)),
+                Err(e) => {
+                    tracing::warn!("nrpt: cannot list existing rules: {e}");
+                    false
+                }
+            };
+            if covered {
+                tracing::info!(
+                    "nrpt: {} already covered by existing rules; skipping",
+                    rule.namespace
+                );
+                return;
+            }
+            if crate::nrpt::gpo_rules_present() {
+                tracing::warn!(
+                    "nrpt: Group Policy DNS rules exist; they may override {}",
+                    rule.namespace
+                );
+            }
+            match crate::nrpt::apply(std::slice::from_ref(&rule)) {
+                Ok(keys) => tracing::info!(
+                    "nrpt: {} -> {:?} installed ({} rule(s))",
+                    rule.namespace,
+                    rule.servers,
+                    keys.len()
+                ),
+                Err(e) => tracing::warn!("nrpt: apply failed: {e}"),
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    tracing::info!("nrpt: no tunnel DNS config within 15s; split DNS not installed");
+}
+
+/// DNS suffix + servers of the VPN tunnel adapter, as an NRPT rule.
+#[cfg(windows)]
+fn tunnel_dns_rule() -> Option<crate::nrpt::NrptRule> {
+    let out = std::process::Command::new("ipconfig")
+        .arg("/all")
+        .output()
+        .ok()?;
+    parse_tunnel_dns(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Extract `(dns suffix, dns servers)` from the first VPN-ish adapter
+/// section of `ipconfig /all` output and shape it into an NRPT rule.
+/// Returns None while the adapter has no usable DNS configuration yet —
+/// notably the gpclient/GPConnect backend, which deliberately sets no
+/// adapter DNS (the service writes its own NRPT rules instead).
+#[cfg(windows)]
+fn parse_tunnel_dns(text: &str) -> Option<crate::nrpt::NrptRule> {
+    #[derive(PartialEq)]
+    enum Field {
+        None,
+        Suffix,
+        Search,
+        Dns,
+    }
+
+    let mut in_vpn = false;
+    let mut field = Field::None;
+    let mut suffix = String::new();
+    let mut search_first = String::new();
+    let mut servers: Vec<std::net::IpAddr> = Vec::new();
+
+    // Value of a labeled line sits after the LAST " : " separator —
+    // rsplit(':') would cut IPv6 values like "fe80::1" in half.
+    fn field_value(t: &str) -> &str {
+        t.rsplit_once(" : ")
+            .or_else(|| t.rsplit_once(':'))
+            .map(|(_, v)| v.trim())
+            .unwrap_or("")
+    }
+
+    let finish = |suffix: &mut String, search: &mut String, servers: &mut Vec<std::net::IpAddr>| {
+        let ns = if !suffix.is_empty() {
+            suffix.clone()
+        } else if !search.is_empty() {
+            search.clone()
+        } else {
+            return None;
+        };
+        if servers.is_empty() {
+            return None;
+        }
+        servers.sort();
+        servers.dedup();
+        Some(crate::nrpt::NrptRule {
+            namespace: crate::nrpt::namespace_for(&ns),
+            servers: servers.clone(),
+        })
+    };
+
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lower = t.to_lowercase();
+        if (lower.contains("adapter") || lower.contains("адаптер")) && t.ends_with(':') {
+            if in_vpn {
+                if let Some(rule) = finish(&mut suffix, &mut search_first, &mut servers) {
+                    return Some(rule);
+                }
+            }
+            in_vpn = [
+                "palo alto",
+                "globalprotect",
+                "gp connect",
+                "gp virtual",
+                "wintun",
+                "tap-windows",
+                "openconnect",
+                "ppp",
+                "vpn",
+                "tunnel",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+            field = Field::None;
+            suffix.clear();
+            search_first.clear();
+            servers.clear();
+            continue;
+        }
+        if !in_vpn {
+            continue;
+        }
+        // A labeled field contains ". . ." leaders or is a bare header
+        // ending in ':' (e.g. "Connection-specific DNS Suffix Search
+        // List :"); anything else continues the previous field.
+        let is_field = t.contains(". . .") || t.ends_with(':');
+        if is_field {
+            field = if lower.contains("connection-specific dns suffix") && lower.contains("search")
+            {
+                Field::Search
+            } else if lower.contains("connection-specific dns suffix") {
+                Field::Suffix
+            } else if lower.contains("dns servers") {
+                Field::Dns
+            } else {
+                Field::None
+            };
+            match field {
+                Field::Suffix => {
+                    let v = field_value(t);
+                    if !v.is_empty() {
+                        suffix = v.trim_end_matches('.').to_string();
+                    }
+                }
+                Field::Dns => {
+                    for tok in field_value(t).split_whitespace() {
+                        if let Ok(ip) = tok.parse::<std::net::IpAddr>() {
+                            servers.push(ip);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // Continuation line: belongs to the current field.
+        match field {
+            Field::Search => {
+                if search_first.is_empty() {
+                    if let Some(tok) = t.split_whitespace().next() {
+                        search_first = tok.trim_end_matches('.').to_string();
+                    }
+                }
+            }
+            Field::Dns => {
+                for tok in t.split_whitespace() {
+                    if let Ok(ip) = tok.parse::<std::net::IpAddr>() {
+                        servers.push(ip);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_vpn {
+        return finish(&mut suffix, &mut search_first, &mut servers);
     }
     None
 }
@@ -1212,6 +1432,8 @@ async fn finish_child(mut child: Child, progress: Arc<Mutex<Progress>>, run: Att
             }
         }
         report.set(ConnState::Disconnected);
+        #[cfg(windows)]
+        let _ = crate::nrpt::sweep_own();
     } else {
         let bin_name = backend_name(&portal.backend);
         let msg = format!(
@@ -1664,6 +1886,61 @@ PPP adapter GP Connect Tunnel:
         // No VPN adapter -> None (the stale-session fast path).
         let plain = "Ethernet adapter Ethernet0:\n\n   IPv4 Address. . . : 192.168.1.10\n";
         assert_eq!(parse_tunnel_ip(plain), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_tunnel_dns_builds_nrpt_rule() {
+        let ipconfig = r#"
+Ethernet adapter Ethernet0:
+
+   Connection-specific DNS Suffix  . : home
+   DNS Servers . . . . . . . . . . . : 192.168.1.1
+                                       8.8.8.8
+
+Unknown adapter vpn.etsp.ru:
+
+   Connection-specific DNS Suffix  . : etsp.ru
+   DNS Servers . . . . . . . . . . . : 10.10.0.2
+                                       2001:db8::53
+   Connection-specific DNS Suffix Search List :
+                                       etsp.ru
+                                       example.com
+"#;
+        let rule = parse_tunnel_dns(ipconfig).expect("rule");
+        assert_eq!(rule.namespace, ".etsp.ru");
+        assert_eq!(
+            rule.servers,
+            vec![
+                "10.10.0.2".parse::<std::net::IpAddr>().unwrap(),
+                "2001:db8::53".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_tunnel_dns_requires_servers_and_suffix() {
+        // Real GP Connect 3.x adapter: suffix but NO adapter DNS servers —
+        // the service owns DNS through its own NRPT rules, so we must not
+        // install a rule with an empty server list.
+        let gp = "Unknown adapter vpn.etsp.ru:\n\n   Connection-specific DNS Suffix  . : etsp.ru\n   IPv4 Address. . . . . . . . . . . : 172.16.24.248(Preferred)\n";
+        assert_eq!(parse_tunnel_dns(gp), None);
+        // DNS servers but no suffix anywhere -> None.
+        let no_suffix = "PPP adapter Wintun:\n\n   DNS Servers . . . . . . . . . . . : 10.0.0.53\n";
+        assert_eq!(parse_tunnel_dns(no_suffix), None);
+        // Search-list fallback when the plain suffix is empty.
+        let search = "PPP adapter Wintun:\n\n   Connection-specific DNS Suffix  . : \n   Connection-specific DNS Suffix Search List :\n                                       corp.example.com\n   DNS Servers . . . . . . . . . . . : 10.0.0.53\n";
+        let rule = parse_tunnel_dns(search).expect("rule");
+        assert_eq!(rule.namespace, ".corp.example.com");
+        assert_eq!(rule.servers.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nrpt_namespace_and_multiszi_roundtrip() {
+        assert_eq!(crate::nrpt::namespace_for("etsp.ru"), ".etsp.ru");
+        assert_eq!(crate::nrpt::namespace_for(".ETSP.ru."), ".ETSP.ru");
     }
 
     #[cfg(windows)]

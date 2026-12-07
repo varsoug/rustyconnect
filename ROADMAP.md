@@ -83,10 +83,20 @@ backend" moves to far-future research.
 
 ## Post-1.0 backlog
 
-- **NRPT split DNS (Windows)** — approved ("тогда делаем"). Server pushes
-  the domain list; we write NRPT rules so corporate domains resolve via
-  tunnel DNS. Study openprotect's registry implementation first (Apache-2.0).
-  Per-portal or global toggle TBD during implementation.
+- **NRPT split DNS (Windows)** — ✅ implemented 2026-12-07, pending live
+  verification. `rustyconnect-core/src/nrpt.rs` writes registry-backed
+  NRPT rules (`rustyconnect-*` keys under `DnsCache\Parameters\
+  DnsPolicyConfig`, `SERVICE_CONTROL_PARAMCHANGE` reload — approach
+  studied from openprotect's `gp-dns`, Apache-2.0). On connect the
+  session polls `ipconfig /all` for the tunnel adapter's DNS suffix +
+  servers and installs `.suffix → servers`; namespaces already covered
+  by foreign rules (e.g. the GPConnect service's own `GPConnect:*` NRPT
+  rules) are skipped. Rules are swept on disconnect, on every connect,
+  and at startup (crash leftovers). Limitations: suffix-level only —
+  explicit per-host split-DNS lists from the portal are not captured
+  (would need a custom vpnc-script wrapper for the openconnect backend);
+  gpclient backend normally needs nothing since GPConnect does its own
+  NRPT. Per-portal/global toggle still TBD if it proves noisy.
 - **SOCKS5 proxy mode** — per-portal `routing: FullTunnel | SocksProxy`.
   On Windows it's niche (per-app VPN without route takeover — e.g. when
   another VPN client owns the routes); on Linux it's the no-root path.

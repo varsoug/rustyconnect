@@ -9,6 +9,8 @@ mod config;
 #[cfg(windows)]
 pub mod gpconnect;
 pub mod netinfo;
+#[cfg(windows)]
+pub mod nrpt;
 mod session;
 
 pub use config::{

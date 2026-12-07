@@ -81,6 +81,9 @@ each item under the watchdog rule above:
 - [ ] Close-to-tray on: window X hides to tray, session keeps running,
       Quit from tray exits cleanly (no ghost icon).
 - [ ] Sleep/resume while connected → automatic reconnect (Windows).
+      **UNVERIFIED** — deferred by user 2026-12-07; reconnect-on-wake code
+      is in place (`WM_POWERBROADCAST` → `TrayAction::SystemResume`) but
+      never exercised live.
 - [ ] Kill the exe (`taskkill /F`) → restart → stale-session cleanup runs,
       no broken routes/DNS.
 - [ ] Password dialog: remember in keyring vs config file; per-portal
@@ -88,6 +91,10 @@ each item under the watchdog rule above:
 - [ ] Portal editor: add/edit/delete, SAML vs password, openconnect vs
       gpclient backend, HIP report modes, gateway field.
 - [ ] Settings: every control live-saves to `config.json`.
+- [ ] NRPT split DNS (Windows): connect → `Get-DnsClientNrptRule` shows
+      `rustyconnect-*` rule(s) for the tunnel suffix (openconnect backend;
+      gpclient relies on the service's own `GPConnect:*` rules — verify
+      they appear instead); disconnect → our rules are gone.
 - [ ] HIP report: only verifiable against a HIP-requiring portal (none
       available) — otherwise check the spawned command line in logs.
 - [ ] Direct gateway: connect via `gateway` field on gpclient

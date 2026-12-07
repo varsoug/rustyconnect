@@ -63,7 +63,13 @@ config, and the OS keyring.
     account `portal|username`, read-fallback to the legacy `palisade`
     service). Also `src/netinfo.rs` — post-connect probes (tunnel IP,
     routes, DNS) behind `NetInfo`, data layer for a future
-    connection-details UI.
+    connection-details UI. `src/nrpt.rs` (Windows-only) — registry-backed
+    NRPT split-DNS rules (`rustyconnect-*` keys under
+    `DnsCache\Parameters\DnsPolicyConfig` + `SERVICE_CONTROL_PARAMCHANGE`,
+    approach from openprotect's gp-dns, Apache-2.0). `install_split_dns`
+    in `session.rs` applies `.suffix → tunnel DNS servers` after
+    Connected, skipping namespaces covered by foreign rules; `sweep_own`
+    removes our keys on disconnect/connect/startup.
 - `rustyconnect-gui/` — CPUI binary (`rustyconnect`): portal list editor, password
   prompt, connect/disconnect, rolling log view, settings, system tray.
   `src/main.rs` holds `RustyConnect`, the `cpui::App` implementation — all UI
