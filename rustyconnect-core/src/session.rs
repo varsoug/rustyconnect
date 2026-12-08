@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -66,6 +67,11 @@ pub enum ConnEvent {
 struct Reporter {
     state: Arc<Mutex<ConnState>>,
     events: mpsc::UnboundedSender<ConnEvent>,
+    /// One-shot gate for interactive prompts: a single connect can raise
+    /// SEVERAL challenges in sequence (OTP, then gateway selection, then
+    /// gateway re-login OTP). Each detection consumes the flag; answering
+    /// (`Job::Respond`) or starting a connect re-arms it.
+    challenge_armed: Arc<AtomicBool>,
 }
 
 impl Reporter {
@@ -136,6 +142,7 @@ impl Session {
                 let report = Reporter {
                     state: state2,
                     events: event_tx,
+                    challenge_armed: Arc::new(AtomicBool::new(true)),
                 };
                 rt.block_on(worker_loop(cmd_rx, report, input_slot2));
             })?;
@@ -293,6 +300,9 @@ async fn worker_loop(
 
         match job {
             Job::Respond(text) => {
+                // The challenge was answered — the portal may ask again
+                // (gateway selection, second OTP), so re-arm detection.
+                report.challenge_armed.store(true, Ordering::SeqCst);
                 #[cfg(unix)]
                 write_input(&input_slot, &text);
                 #[cfg(windows)]
@@ -316,6 +326,7 @@ async fn worker_loop(
                 openconnect_bin: bin,
             } => {
                 report.set(ConnState::Connecting);
+                report.challenge_armed.store(true, Ordering::SeqCst);
                 #[cfg(windows)]
                 let _ = crate::nrpt::sweep_own();
                 if !stale_cleared {
@@ -812,7 +823,6 @@ struct Progress {
     info: TunnelInfo,
     stage: String,
     last_line: String,
-    challenge_sent: bool,
 }
 
 /// Incremental scanner over the child's raw output stream.
@@ -824,19 +834,24 @@ struct Progress {
 /// instruction line may be localized, and on Windows gnulib degrades
 /// non-ASCII text to `?` — so `is_challenge_prompt` cannot be trusted to
 /// fire on text alone. Scan the byte stream for the ASCII marker instead.
+/// Interactive-prompt markers openconnect prints WITHOUT a trailing
+/// newline (prompt_for_input / prompt_opt_select do fprintf+fflush):
+/// - `Challenge: ` — OTP/token field label (auth-globalprotect challenge_cb)
+/// - `GATEWAY: [` — the portal's gateway-selection dropdown
+const PROMPT_MARKERS: [&[u8]; 2] = [b"Challenge: ", b"GATEWAY: ["];
+
 #[derive(Default)]
 struct PromptScanner {
     pending: Vec<u8>,
-    marker_seen: bool,
+    /// Whether a marker is currently sitting in `pending` — gives
+    /// rising-edge detection: the marker stays until a newline drains it,
+    /// so it must not re-fire on every subsequent chunk.
+    marker_active: bool,
 }
 
 impl PromptScanner {
-    const MARKER: &'static [u8] = b"Challenge: ";
-
-    /// Feed raw bytes; returns newly completed lines plus whether the
-    /// interactive challenge marker appeared in what has been seen so far
-    /// (true only on the transition — the marker stays in `pending` until
-    /// a newline eventually arrives).
+    /// Feed raw bytes; returns newly completed lines plus whether a prompt
+    /// marker newly appeared (rising edge only).
     fn push(&mut self, bytes: &[u8]) -> (Vec<String>, bool) {
         self.pending.extend_from_slice(bytes);
         let mut lines = Vec::new();
@@ -849,34 +864,53 @@ impl PromptScanner {
                 lines.push(line);
             }
         }
+        let present = PROMPT_MARKERS
+            .iter()
+            .any(|m| self.pending.windows(m.len()).any(|w| w == *m));
         let mut marker = false;
-        if !self.marker_seen
-            && self
-                .pending
-                .windows(Self::MARKER.len())
-                .any(|w| w == Self::MARKER)
-        {
-            self.marker_seen = true;
+        if present && !self.marker_active {
+            self.marker_active = true;
             marker = true;
+        } else if !present {
+            self.marker_active = false;
         }
         (lines, marker)
     }
 }
 
-/// The child printed openconnect's interactive `Challenge: ` prompt label.
-/// Surface the OTP dialog even when no parseable text line gave it away.
+/// A prompt marker was seen in the raw stream (or a matching line was
+/// parsed). Surface the dialog even when no parseable text line gave it
+/// away — the server's instruction may be localized or mojibake'd.
 fn marker_challenge(report: &Reporter, progress: &Arc<Mutex<Progress>>) {
-    let mut p = progress.lock().unwrap();
-    if p.challenge_sent || p.connected {
+    let last_line = {
+        let p = progress.lock().unwrap();
+        if p.connected {
+            return;
+        }
+        p.last_line.clone()
+    };
+    if !report.challenge_armed.swap(false, Ordering::SeqCst) {
         return;
     }
-    p.challenge_sent = true;
-    let msg = server_message(&p.last_line);
-    // A mojibake'd server message (`?????…`) carries no information —
-    // fall back to a generic prompt rather than showing question marks.
-    let msg = if msg.chars().any(|c| c.is_alphanumeric()) {
-        msg
+    // The marker may be glued to the front of the server's message line
+    // ("Challenge: Please select …") — strip it, then prefer that message
+    // over server_message's keyword filter (which would reject words like
+    // "gateway" that are legitimate prompt text here).
+    let stripped = last_line
+        .trim_start()
+        .strip_prefix("Challenge: ")
+        .unwrap_or(last_line.trim())
+        .trim()
+        .to_string();
+    let lower = stripped.to_lowercase();
+    let informative = stripped.chars().any(|c| c.is_alphanumeric())
+        && !stripped.contains("://")
+        && !lower.starts_with("post ")
+        && !lower.starts_with("get ");
+    let msg = if informative {
+        stripped
     } else {
+        // Mojibake (`?????…`) or an internal log line — generic fallback.
         "Enter the one-time code".into()
     };
     report.send(ConnEvent::Challenge(msg));
@@ -953,8 +987,10 @@ fn process_line(line: &str, report: &Reporter, progress: &Arc<Mutex<Progress>>, 
             p.stage = stage.into();
             report.send(ConnEvent::Stage(stage.into()));
         }
-        if !p.challenge_sent && is_challenge_prompt(line) {
-            p.challenge_sent = true;
+        // Text-based detection: catches prompts whose marker bytes were
+        // glued into a completed line. The armed flag is consumed so the
+        // same prompt cannot fire twice (marker + its completing line).
+        if is_challenge_prompt(line) && report.challenge_armed.swap(false, Ordering::SeqCst) {
             let msg = server_message(&p.last_line);
             report.send(ConnEvent::Challenge(msg));
         }
@@ -967,7 +1003,6 @@ fn process_line(line: &str, report: &Reporter, progress: &Arc<Mutex<Progress>>, 
 /// OpenConnect prints "Enter login credentials" whenever it starts a fresh
 /// authentication dialog — including after a retry, when the password field is
 /// asked for again rather than a one-time code.
-#[cfg_attr(windows, allow(dead_code))]
 fn is_login_prompt(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     l.contains("enter login credentials") || l.contains("enter your username")
@@ -1383,6 +1418,9 @@ fn is_challenge_prompt(line: &str) -> bool {
         "verification code",
         "otp",
         "одноразов",
+        // Gateway-selection dropdown display: "GATEWAY: [Extn-ETSP]:…"
+        // (the INFO line "N gateway servers available:" does not match).
+        "gateway: [",
     ]
     .iter()
     .any(|p| l.contains(p))
@@ -1690,6 +1728,16 @@ async fn pump_output(mut child: Child, run: Attempt) {
 
     let progress = Arc::new(Mutex::new(Progress::default()));
 
+    // After the portal redirects to a gateway, openconnect prints
+    // "Enter login credentials" AGAIN — `--passwd-on-stdin` only covers
+    // the first prompt, so repeats must be answered through the same
+    // stdin pipe (mirrors the Unix PTY path; `reuse_credentials` gates
+    // the repeats there too).
+    let answer_logins = portal.backend == crate::Backend::Openconnect
+        && portal.auth == crate::AuthMode::Password
+        && portal.reuse_credentials;
+    let login_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
     let stderr = child.stderr.take();
     let stdout = child.stdout.take();
     let readers: [Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>; 2] = [
@@ -1701,6 +1749,9 @@ async fn pump_output(mut child: Child, run: Attempt) {
         let (events, progress) = (events.clone(), Arc::clone(&progress));
         let report = report.clone();
         let portal_name = portal.portal.clone();
+        let login_seen = Arc::clone(&login_seen);
+        let input_slot = Arc::clone(&input_slot);
+        let password = password.clone();
         handles.push(tokio::spawn(async move {
             let mut s = s;
             let mut scanner = PromptScanner::default();
@@ -1714,6 +1765,19 @@ async fn pump_output(mut child: Child, run: Attempt) {
                             tracing::info!("openconnect: {line}");
                             let _ = events.send(ConnEvent::Log(line.clone()));
                             process_line(&line, &report, &progress, &portal_name);
+                            // Skip the first login prompt: --passwd-on-stdin
+                            // already queued the password for it.
+                            if answer_logins
+                                && is_login_prompt(&line)
+                                && login_seen.fetch_add(1, Ordering::SeqCst) > 0
+                            {
+                                if let Some(pw) = password.clone() {
+                                    let slot = Arc::clone(&input_slot);
+                                    tokio::spawn(async move {
+                                        write_input_async(&slot, &pw).await;
+                                    });
+                                }
+                            }
                         }
                         if marker {
                             marker_challenge(&report, &progress);
@@ -1807,6 +1871,7 @@ mod tests {
         let report = Reporter {
             state: Arc::new(Mutex::new(ConnState::Disconnected)),
             events: tx,
+            challenge_armed: Arc::new(AtomicBool::new(true)),
         };
         let progress = Arc::new(Mutex::new(Progress::default()));
         progress.lock().unwrap().last_line = "??????? ??????? ?????? ?? ????????.".into();
@@ -1815,9 +1880,13 @@ mod tests {
             ConnEvent::Challenge(msg) => assert_eq!(msg, "Enter the one-time code"),
             other => panic!("expected Challenge, got {other:?}"),
         }
-        // Second call is a no-op (challenge_sent already set).
+        // Second call is a no-op while disarmed…
         marker_challenge(&report, &progress);
         assert!(rx.try_recv().is_err());
+        // …but re-arming (as Job::Respond does) allows the next prompt.
+        report.challenge_armed.store(true, Ordering::SeqCst);
+        marker_challenge(&report, &progress);
+        assert!(matches!(rx.try_recv(), Ok(ConnEvent::Challenge(_))));
     }
 
     fn args_of(cmd: &Command) -> Vec<String> {
@@ -2259,6 +2328,7 @@ Unknown adapter vpn.etsp.ru:
         let report = Reporter {
             state: Arc::new(Mutex::new(ConnState::Connecting)),
             events,
+            challenge_armed: Arc::new(AtomicBool::new(true)),
         };
         let progress = Arc::new(Mutex::new(Progress::default()));
         process_line(
