@@ -815,6 +815,73 @@ struct Progress {
     challenge_sent: bool,
 }
 
+/// Incremental scanner over the child's raw output stream.
+///
+/// Line-based readers are not enough for prompt detection: openconnect's
+/// `prompt_for_input` prints the field label (`Challenge: `) with NO
+/// trailing newline and flushes — the bytes arrive immediately but never
+/// form a complete line until much later. Meanwhile the server's own
+/// instruction line may be localized, and on Windows gnulib degrades
+/// non-ASCII text to `?` — so `is_challenge_prompt` cannot be trusted to
+/// fire on text alone. Scan the byte stream for the ASCII marker instead.
+#[derive(Default)]
+struct PromptScanner {
+    pending: Vec<u8>,
+    marker_seen: bool,
+}
+
+impl PromptScanner {
+    const MARKER: &'static [u8] = b"Challenge: ";
+
+    /// Feed raw bytes; returns newly completed lines plus whether the
+    /// interactive challenge marker appeared in what has been seen so far
+    /// (true only on the transition — the marker stays in `pending` until
+    /// a newline eventually arrives).
+    fn push(&mut self, bytes: &[u8]) -> (Vec<String>, bool) {
+        self.pending.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = self.pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&raw)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            if !line.is_empty() {
+                lines.push(line);
+            }
+        }
+        let mut marker = false;
+        if !self.marker_seen
+            && self
+                .pending
+                .windows(Self::MARKER.len())
+                .any(|w| w == Self::MARKER)
+        {
+            self.marker_seen = true;
+            marker = true;
+        }
+        (lines, marker)
+    }
+}
+
+/// The child printed openconnect's interactive `Challenge: ` prompt label.
+/// Surface the OTP dialog even when no parseable text line gave it away.
+fn marker_challenge(report: &Reporter, progress: &Arc<Mutex<Progress>>) {
+    let mut p = progress.lock().unwrap();
+    if p.challenge_sent || p.connected {
+        return;
+    }
+    p.challenge_sent = true;
+    let msg = server_message(&p.last_line);
+    // A mojibake'd server message (`?????…`) carries no information —
+    // fall back to a generic prompt rather than showing question marks.
+    let msg = if msg.chars().any(|c| c.is_alphanumeric()) {
+        msg
+    } else {
+        "Enter the one-time code".into()
+    };
+    report.send(ConnEvent::Challenge(msg));
+}
+
 /// Translate one openconnect output line into state/stage/challenge events.
 fn process_line(line: &str, report: &Reporter, progress: &Arc<Mutex<Progress>>, portal: &str) {
     let mut p = progress.lock().unwrap();
@@ -1506,7 +1573,7 @@ async fn pump_output(child: Child, run: Attempt) {
             .and_then(|f| f.try_clone().ok());
         tokio::task::spawn_blocking(move || {
             let Some(master) = master else { return };
-            use std::io::{BufRead, BufReader, Write};
+            use std::io::{BufReader, Read, Write};
             let mut writer = match master.try_clone() {
                 Ok(w) => w,
                 Err(e) => {
@@ -1522,51 +1589,57 @@ async fn pump_output(child: Child, run: Attempt) {
             // retry, and must work with or without `reuse_credentials`.
             let mut password_pending = needs_interactive_password;
             let mut reader = BufReader::new(master);
+            let mut scanner = PromptScanner::default();
+            let mut chunk = [0u8; 8192];
             loop {
-                let mut raw = String::new();
-                match reader.read_line(&mut raw) {
+                match reader.read(&mut chunk) {
                     Ok(0) => {
                         tracing::info!("pty reader: EOF");
                         break;
                     }
-                    Ok(_) => {
-                        let line = raw.trim_end_matches(['\n', '\r']).to_string();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        tracing::info!("openconnect: {line}");
-                        let _ = events.send(ConnEvent::Log(line.clone()));
-                        process_line(&line, &report, &progress, &portal_name);
+                    Ok(n) => {
+                        let (lines, marker) = scanner.push(&chunk[..n]);
+                        for line in lines {
+                            tracing::info!("openconnect: {line}");
+                            let _ = events.send(ConnEvent::Log(line.clone()));
+                            process_line(&line, &report, &progress, &portal_name);
 
-                        if is_login_prompt(&line) && password_auth && (password_pending || reuse) {
-                            let first = password_pending;
-                            password_pending = false;
-                            if let Some(pw) = password.as_deref() {
-                                tracing::info!(
-                                    "answering login prompt ({}{})",
-                                    if first { "first" } else { "repeat" },
-                                    if prompt_wants_user {
-                                        ", user+password"
+                            if is_login_prompt(&line)
+                                && password_auth
+                                && (password_pending || reuse)
+                            {
+                                let first = password_pending;
+                                password_pending = false;
+                                if let Some(pw) = password.as_deref() {
+                                    tracing::info!(
+                                        "answering login prompt ({}{})",
+                                        if first { "first" } else { "repeat" },
+                                        if prompt_wants_user {
+                                            ", user+password"
+                                        } else {
+                                            ", password"
+                                        }
+                                    );
+                                    let write =
+                                        |w: &mut std::fs::File, s: &str| -> std::io::Result<()> {
+                                            w.write_all(s.as_bytes())?;
+                                            w.write_all(b"\n")?;
+                                            w.flush()
+                                        };
+                                    let wrote = if prompt_wants_user {
+                                        write(&mut writer, &username)
+                                            .and_then(|_| write(&mut writer, pw))
                                     } else {
-                                        ", password"
-                                    }
-                                );
-                                let write =
-                                    |w: &mut std::fs::File, s: &str| -> std::io::Result<()> {
-                                        w.write_all(s.as_bytes())?;
-                                        w.write_all(b"\n")?;
-                                        w.flush()
+                                        write(&mut writer, pw)
                                     };
-                                let wrote = if prompt_wants_user {
-                                    write(&mut writer, &username)
-                                        .and_then(|_| write(&mut writer, pw))
-                                } else {
-                                    write(&mut writer, pw)
-                                };
-                                if let Err(e) = wrote {
-                                    tracing::info!("reuse write failed: {e}");
+                                    if let Err(e) = wrote {
+                                        tracing::info!("reuse write failed: {e}");
+                                    }
                                 }
                             }
+                        }
+                        if marker {
+                            marker_challenge(&report, &progress);
                         }
                     }
                     Err(e) => {
@@ -1599,7 +1672,7 @@ async fn pump_output(mut child: Child, run: Attempt) {
         report,
     } = run;
     let events = report.events.clone();
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // On Windows stdin is a pipe (not a PTY). The handle was taken in
     // spawn_openconnect and stored in input_slot; take it back to write the
@@ -1617,7 +1690,6 @@ async fn pump_output(mut child: Child, run: Attempt) {
 
     let progress = Arc::new(Mutex::new(Progress::default()));
 
-    use tokio::io::AsyncBufReadExt;
     let stderr = child.stderr.take();
     let stdout = child.stdout.take();
     let readers: [Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>; 2] = [
@@ -1630,11 +1702,24 @@ async fn pump_output(mut child: Child, run: Attempt) {
         let report = report.clone();
         let portal_name = portal.portal.clone();
         handles.push(tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::info!("openconnect: {line}");
-                let _ = events.send(ConnEvent::Log(line.clone()));
-                process_line(&line, &report, &progress, &portal_name);
+            let mut s = s;
+            let mut scanner = PromptScanner::default();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match s.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let (lines, marker) = scanner.push(&chunk[..n]);
+                        for line in lines {
+                            tracing::info!("openconnect: {line}");
+                            let _ = events.send(ConnEvent::Log(line.clone()));
+                            process_line(&line, &report, &progress, &portal_name);
+                        }
+                        if marker {
+                            marker_challenge(&report, &progress);
+                        }
+                    }
+                }
             }
         }));
     }
@@ -1679,6 +1764,60 @@ mod tests {
             server_message("POST https://x/prelogin.esp"),
             "Enter the one-time code"
         );
+    }
+
+    #[test]
+    fn prompt_scanner_finds_marker_without_newline() {
+        // The real-world case: "Challenge: " is flushed with no '\n', so a
+        // line reader never sees it — the byte scanner must.
+        let mut sc = PromptScanner::default();
+        let (lines, marker) = sc.push(b"some message\nChallenge: ");
+        assert_eq!(lines, vec!["some message"]);
+        assert!(marker);
+        // Marker reported only once.
+        let (_, marker) = sc.push(b"more output\n");
+        assert!(!marker);
+    }
+
+    #[test]
+    fn prompt_scanner_handles_split_marker() {
+        let mut sc = PromptScanner::default();
+        assert!(!sc.push(b"Chall").1);
+        assert!(!sc.push(b"enge").1);
+        assert!(sc.push(b": ").1);
+    }
+
+    #[test]
+    fn prompt_scanner_marker_inside_completed_line() {
+        // If the marker ever arrives followed by a newline in the same
+        // chunk, it becomes a normal line (caught by is_challenge_prompt)
+        // and the raw-marker flag may or may not fire — either way the
+        // challenge is reported exactly once by the caller's guard.
+        let mut sc = PromptScanner::default();
+        let (lines, _) = sc.push(b"Challenge: \nConnected as 1.2.3.4\n");
+        assert_eq!(lines[0], "Challenge: ");
+        assert!(is_challenge_prompt(&lines[0]));
+    }
+
+    #[test]
+    fn marker_challenge_falls_back_on_mojibake() {
+        // Server message degraded to '?' by the child's locale handling —
+        // the dialog must not show question marks.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let report = Reporter {
+            state: Arc::new(Mutex::new(ConnState::Disconnected)),
+            events: tx,
+        };
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        progress.lock().unwrap().last_line = "??????? ??????? ?????? ?? ????????.".into();
+        marker_challenge(&report, &progress);
+        match rx.try_recv().unwrap() {
+            ConnEvent::Challenge(msg) => assert_eq!(msg, "Enter the one-time code"),
+            other => panic!("expected Challenge, got {other:?}"),
+        }
+        // Second call is a no-op (challenge_sent already set).
+        marker_challenge(&report, &progress);
+        assert!(rx.try_recv().is_err());
     }
 
     fn args_of(cmd: &Command) -> Vec<String> {
