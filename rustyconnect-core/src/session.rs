@@ -1041,7 +1041,9 @@ fn install_split_dns() {
     for _ in 0..30 {
         if let Some(rule) = tunnel_dns_rule() {
             let covered = match crate::nrpt::foreign_namespaces() {
-                Ok(ns) => ns.iter().any(|n| n.eq_ignore_ascii_case(&rule.namespace)),
+                Ok(ns) => ns
+                    .iter()
+                    .any(|n| crate::nrpt::namespace_covers(n, &rule.namespace)),
                 Err(e) => {
                     tracing::warn!("nrpt: cannot list existing rules: {e}");
                     false

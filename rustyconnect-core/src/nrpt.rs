@@ -90,6 +90,32 @@ pub fn namespace_for(domain: &str) -> String {
     format!(".{d}")
 }
 
+/// Does an existing NRPT namespace `foreign` already cover `ns`?
+///
+/// NRPT namespaces match the domain itself and all subdomains, and the
+/// most specific match wins — so a foreign `.ru` rule covers our
+/// `.etsp.ru`, and a catch-all (`{.}` / `.` as written by the GPConnect
+/// service) covers everything. Both sides are normalised before compare.
+/// Pure function — unit-tested without touching the registry.
+pub fn namespace_covers(foreign: &str, ns: &str) -> bool {
+    fn norm(s: &str) -> String {
+        let s = s
+            .trim()
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+            .trim()
+            .trim_end_matches('.');
+        if s.is_empty() {
+            // `{.}` / `.` / empty — the catch-all namespace.
+            return ".".to_string();
+        }
+        format!(".{}", s.trim_start_matches('.').to_lowercase())
+    }
+    let f = norm(foreign);
+    let n = norm(ns);
+    f == "." || n == f || (n.len() > f.len() && n.ends_with(&f))
+}
+
 /// Write one rule key. Returns the created subkey name.
 fn write_rule(parent: &RegKey, key_name: &str, rule: &NrptRule) -> io::Result<()> {
     let (rule_key, _) = parent.create_subkey(key_name)?;
@@ -331,5 +357,66 @@ mod tests {
         // future refactor accidentally matching GPConnect's rules.
         assert!("rustyconnect-deadbeef".starts_with(OWN_PREFIX));
         assert!(!"GPConnect:abc".starts_with(OWN_PREFIX));
+    }
+
+    #[test]
+    fn namespace_covers_exact_and_case() {
+        assert!(namespace_covers(".etsp.ru", ".etsp.ru"));
+        assert!(namespace_covers("etsp.ru", ".ETSP.RU"));
+        assert!(!namespace_covers(".etsp.ru", ".other.ru"));
+    }
+
+    #[test]
+    fn namespace_covers_parent_suffix() {
+        // NRPT `.ru` matches ru and every subdomain, so it covers .etsp.ru.
+        assert!(namespace_covers(".ru", ".etsp.ru"));
+        assert!(namespace_covers(".example.com", ".sub.example.com"));
+        // Dot boundary: .sp.ru must NOT cover .etsp.ru.
+        assert!(!namespace_covers(".sp.ru", ".etsp.ru"));
+        assert!(!namespace_covers(".notexample.com", ".example.com"));
+    }
+
+    #[test]
+    fn namespace_covers_catch_all() {
+        // The GPConnect service writes its catch-all as `{.}` in the
+        // PowerShell view; the registry blob may hold `.` instead.
+        for catch_all in ["{.}", ".", "{}", ""] {
+            assert!(
+                namespace_covers(catch_all, ".etsp.ru"),
+                "{catch_all:?} should cover everything"
+            );
+        }
+        assert!(!namespace_covers(".etsp.ru", "{.}"));
+    }
+
+    /// Best-effort registry round-trip: apply one `rustyconnect-` rule,
+    /// see it listed, then remove it. Requires an elevated test run —
+    /// unelevated it returns early on the permission error, so it never
+    /// fails on CI/dev machines.
+    #[test]
+    fn registry_roundtrip_selftest() {
+        let rule = NrptRule {
+            namespace: ".rustyconnect-selftest.invalid".to_string(),
+            servers: vec!["192.0.2.1".parse().unwrap()],
+        };
+        let keys = match apply(std::slice::from_ref(&rule)) {
+            Ok(k) => k,
+            Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("apply failed: {e}"),
+        };
+        assert_eq!(keys.len(), 1);
+        assert!(keys[0].starts_with(OWN_PREFIX));
+        // foreign_namespaces() skips our own keys by design — verify the
+        // rule landed by reading the subkey directly.
+        let parent = nrpt_parent().expect("parent");
+        let rule_key = parent
+            .open_subkey_with_flags(&keys[0], KEY_READ)
+            .expect("rule key");
+        let raw = rule_key.get_raw_value("Name").expect("Name value");
+        assert_eq!(decode_multi_sz(&raw.bytes), vec![rule.namespace.clone()]);
+        remove(&keys).expect("remove");
+        assert!(parent.open_subkey_with_flags(&keys[0], KEY_READ).is_err());
+        // Sweep must be a no-op now (nothing of ours left behind).
+        assert_eq!(sweep_own().expect("sweep"), 0);
     }
 }
