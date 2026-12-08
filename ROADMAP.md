@@ -128,18 +128,16 @@ backend" moves to far-future research.
 - **gpclient flags in Settings** — surface `--mtu`, `--cookie-cache`,
   `--log-format json` (JSON logs would replace heuristic output parsing).
   Cheap wins once Settings UI stabilises.
-- **TOTP auto-generation** — manual OTP entry already works (Challenge
-  dialog); automate it for the openconnect backend via
-  `--token-mode=totp --token-secret=<base32 seed>` (openconnect 9.x;
-  gpclient has no equivalent flag). Needs a per-portal seed field
-  (keyring-only — it is a second-factor secret), editor UI, and
-  `build_command` plumbing.
 - **Linux tray (StatusNotifierItem)** — ksni or gplatch-style; unlocks
   close-to-tray + wake-reconnect on Linux. Reference: gplatch (GPL —
   study only).
 
 ## Far future
 
+- **TOTP auto-generation** — manual OTP entry already works (Challenge
+  dialog); auto-generation via openconnect's `--token-mode=totp
+  --token-secret` was considered and shelved as a questionable feature
+  (storing second-factor seeds). Revisit only on demand.
 - **Headless SAML / Okta** — full HTTP auth without a browser (SSH,
   containers). Farthest backlog; mostly irrelevant for a GUI client.
 - **Multi-instance tunnels** — several portals connected at once
