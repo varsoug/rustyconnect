@@ -3,7 +3,7 @@
 All notable changes to RustyConnect. The project was renamed from Palisade
 during development; pre-rename history lives in git.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-08
 
 ### Added
 
@@ -36,6 +36,15 @@ during development; pre-rename history lives in git.
   Run value migrates to `RustyConnect`.
 - NixOS-first packaging: flake, `services.rustyconnect` module, dev shell,
   `rustyconnect-helper` privileged-helper workspace (Linux).
+- NRPT split DNS on Windows (`rustyconnect_core::nrpt`): after connect,
+  the tunnel adapter's DNS suffix + servers are pinned into registry-backed
+  NRPT rules so corporate names resolve via the tunnel even when another
+  VPN owns the routes. Foreign-covered namespaces (e.g. the GPConnect
+  service's own rules) are skipped; our `rustyconnect-*` rules are swept on
+  disconnect, on connect, and at startup.
+- `ConnState::Disconnecting` so teardown progress (GPConnect IPC
+  disconnect/service restart) is visible in the UI and tray instead of
+  sitting on "Connected".
 
 ### Fixed
 
@@ -47,7 +56,15 @@ during development; pre-rename history lives in git.
   no reconnect loop.
 - Password written through `input_slot` on Windows (gpclient blocks on
   `read_line()` otherwise).
-
-## [0.1.0] — never released under this name
-
-Development line; see git history for the egui/Slint/CPUI evolution.
+- Tunnel IP never appeared for gpclient: `ipconfig` prints
+  `172.16.24.247(Preferred)` and the parser kept the parenthetical
+  suffix, failing IPv4 validation; the first token is now used, and the
+  address is polled for ~15 s after "Connected" since the adapter lags.
+- Disconnect appeared instant with no progress: added the
+  `Disconnecting` state around backend teardown.
+- Stale-session cleanup only ran lazily on the first Connect — a killed
+  GUI left the GPConnect tunnel up while the app reported Disconnected.
+  Windows now cleans up once at session-worker startup.
+- Switching a portal's `password_storage` in the editor left the secret
+  in the old store (plaintext in `config.json` while set to Keyring);
+  the editor now migrates the password between config and keyring.
